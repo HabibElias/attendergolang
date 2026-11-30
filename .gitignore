@@ -1,0 +1,28 @@
+# Binaries and build artifacts
+/bin/
+/tmp/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.txt
+
+# Environment and secrets
+.env
+.env.local
+
+# SQLite database files
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Editor / OS metadata
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
