@@ -112,8 +112,10 @@ func seedDemoData(db *gorm.DB) {
 		db.FirstOrCreate(&extraStudents[i], "email = ?", extraStudents[i].Email)
 	}
 
+	seedAltSection(db, teacherTwo)
+
 	var count int64
-	db.Model(&entities.Classroom{}).Count(&count)
+	db.Model(&entities.Classroom{}).Where("teacher_id = ?", teacher.ID).Count(&count)
 	if count > 0 {
 		return
 	}
@@ -142,20 +144,6 @@ func seedDemoData(db *gorm.DB) {
 	for i := range courses {
 		db.Create(&courses[i])
 	}
-
-	altSection := entities.Classroom{
-		TeacherID:      teacherTwo.ID,
-		Code:           "CS 301",
-		Name:           "Software Engineering (Sec B)",
-		Room:           "Lab 108",
-		InstructorName: teacherTwo.FullName,
-		Icon:           "book",
-		Schedules: []entities.ClassSchedule{
-			{Day: "Tuesday", StartTime: "11:00", EndTime: "12:30"},
-			{Day: "Thursday", StartTime: "11:00", EndTime: "12:30"},
-		},
-	}
-	db.Create(&altSection)
 
 	pendingApplicant := entities.User{
 		ID:              uuid.MustParse("33333333-3333-4333-8333-333333333099"),
@@ -269,4 +257,23 @@ func seedDemoData(db *gorm.DB) {
 		TimeRange:  "All Day",
 		Kind:       "holiday",
 	})
+}
+
+// seedAltSection runs on every seed so databases created before the second
+// instructor existed still get the duplicate CS 301 section.
+func seedAltSection(db *gorm.DB, teacherTwo entities.User) {
+	altSection := entities.Classroom{
+		TeacherID:      teacherTwo.ID,
+		Code:           "CS 301",
+		Name:           "Software Engineering (Sec B)",
+		Room:           "Lab 108",
+		InstructorName: teacherTwo.FullName,
+		Icon:           "book",
+		Schedules: []entities.ClassSchedule{
+			{Day: "Tuesday", StartTime: "11:00", EndTime: "12:30"},
+			{Day: "Thursday", StartTime: "11:00", EndTime: "12:30"},
+		},
+	}
+	db.Where("teacher_id = ? AND code = ?", altSection.TeacherID, altSection.Code).
+		FirstOrCreate(&altSection)
 }

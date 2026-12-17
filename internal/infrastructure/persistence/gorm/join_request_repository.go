@@ -83,8 +83,9 @@ func (r *joinRequestRepository) ListByStudentID(ctx context.Context, studentID u
 		Preload("Classroom").
 		Preload("Classroom.Teacher").
 		Preload("Student").
-		Where("student_id = ?", studentID).
-		Order("created_at DESC").
+		Joins("JOIN classrooms ON classrooms.id = course_join_requests.class_id AND classrooms.deleted_at IS NULL").
+		Where("course_join_requests.student_id = ?", studentID).
+		Order("course_join_requests.created_at DESC").
 		Find(&items).Error
 	return items, err
 }

@@ -223,4 +223,19 @@ func TestHTTPWorkflowSmoke(t *testing.T) {
 
 	status, _ = doJSON(t, app, http.MethodPost, fmt.Sprintf("/api/v1/sessions/%d/close", classes[0].ID), teacherToken, nil)
 	require.Equal(t, http.StatusOK, status)
+
+	// Deleting a class must not leave orphaned join requests in the student's list.
+	var studentReqs []struct {
+		ID string `json:"id"`
+	}
+	_, env = doJSON(t, app, http.MethodGet, "/api/v1/classes/join-requests", studentToken, nil)
+	require.NoError(t, json.Unmarshal(env.Data, &studentReqs))
+	require.Len(t, studentReqs, 1)
+
+	status, _ = doJSON(t, app, http.MethodDelete, fmt.Sprintf("/api/v1/classes/%d", classes[0].ID), teacherToken, nil)
+	require.Equal(t, http.StatusOK, status)
+
+	_, env = doJSON(t, app, http.MethodGet, "/api/v1/classes/join-requests", studentToken, nil)
+	require.NoError(t, json.Unmarshal(env.Data, &studentReqs))
+	require.Empty(t, studentReqs)
 }
