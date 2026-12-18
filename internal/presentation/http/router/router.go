@@ -13,9 +13,15 @@ import (
 type Dependencies struct {
 	UserRepo          repositories.UserRepository
 	Tokens            *security.JWTUtils
+	Sessions          middleware.SessionValidator
+	DenialRecorder    middleware.DenialRecorder
+	RequestAuditor    middleware.RequestAuditor
+	AdminRequireMFA   bool
 	HealthHandler     *handlers.HealthHandler
 	DashboardHandler  *handlers.DashboardHandler
 	AuthHandler       *handlers.AuthHandler
+	SecurityHandler   *handlers.SecurityHandler
+	AdminHandler      *handlers.AdminHandler
 	ProfileHandler    *handlers.ProfileHandler
 	ClassHandler      *handlers.ClassHandler
 	SessionHandler    *handlers.SessionHandler
@@ -25,62 +31,109 @@ type Dependencies struct {
 
 func SetupRoutes(app *fiber.App, deps Dependencies) {
 	app.Get("/health", deps.HealthHandler.HealthCheck)
-
 	v1 := app.Group("/api/v1")
 	v1.Get("/health", deps.HealthHandler.HealthCheck)
 
-	authLimiter := middleware.RateLimitMiddleware(20, 1*time.Minute)
-	authGroup := v1.Group("/auth")
-	authGroup.Post("/signup", authLimiter, deps.AuthHandler.Signup)
-	authGroup.Post("/login", authLimiter, deps.AuthHandler.Login)
-	authGroup.Post("/refresh", deps.AuthHandler.Refresh)
+	setupAuthRoutes(v1, deps)
 
-	jwtOnly := v1.Group("", middleware.JWTMiddleware(deps.UserRepo, deps.Tokens))
-	jwtOnly.Post("/auth/logout", deps.AuthHandler.Logout)
-	jwtOnly.Get("/profile", deps.ProfileHandler.GetProfile)
-	jwtOnly.Put("/profile", deps.ProfileHandler.UpdateProfile)
-	jwtOnly.Post("/profile/onboarding", deps.ProfileHandler.SetupOnboarding)
-	jwtOnly.Get("/classes/discover", deps.ClassHandler.DiscoverClasses)
-	jwtOnly.Post("/classes/students/lookup", deps.ClassHandler.LookupStudents)
+	jwt := middleware.JWTMiddleware(deps.UserRepo, deps.Tokens, deps.Sessions)
+	userLimit := middleware.UserRateLimitMiddleware(300, time.Minute)
+	audit := middleware.AuditMiddleware(deps.RequestAuditor)
 
-	protected := v1.Group(
-		"",
-		middleware.JWTMiddleware(deps.UserRepo, deps.Tokens),
-		middleware.RoleAuthMiddleware(),
-	)
+	account := newChain(v1, jwt, userLimit, audit)
+	setupAccountRoutes(account, deps)
 
-	protected.Get("/dashboard", deps.DashboardHandler.GetDashboard)
-	protected.Get("/calendar", deps.DashboardHandler.ListCalendar)
+	protected := newChain(v1, jwt, userLimit, middleware.RoleAuthMiddleware(deps.DenialRecorder), audit)
+	setupAdminRoutes(protected.with(middleware.AdminMFAMiddleware(deps.AdminRequireMFA)), deps.AdminHandler)
+	setupClassroomRoutes(protected, deps)
+}
 
-	classes := protected.Group("/classes")
-	classes.Get("", deps.ClassHandler.ListClasses)
-	classes.Post("", deps.ClassHandler.CreateClass)
-	classes.Post("/join", deps.ClassHandler.JoinClass)
-	classes.Get("/join-requests", deps.ClassHandler.ListJoinRequests)
-	classes.Post("/join-requests", deps.ClassHandler.RequestJoinClass)
-	classes.Patch("/join-requests/:id/review", deps.ClassHandler.ReviewJoinRequest)
-	classes.Get("/students", deps.ClassHandler.ListDirectory)
-	classes.Post("/students", deps.ClassHandler.EnrollSingleStudent)
-	classes.Post("/students/bulk", deps.ClassHandler.BulkEnrollStudents)
-	classes.Get("/:id", deps.ClassHandler.GetClass)
-	classes.Put("/:id", deps.ClassHandler.UpdateClass)
-	classes.Delete("/:id", deps.ClassHandler.DeleteClass)
+// setupAuthRoutes registers unauthenticated endpoints behind per-IP limits.
+func setupAuthRoutes(v1 fiber.Router, deps Dependencies) {
+	login := middleware.RateLimitMiddleware(10, time.Minute)
+	recovery := middleware.RateLimitMiddleware(5, 15*time.Minute)
+	auth := v1.Group("/auth")
+	auth.Post("/signup", recovery, deps.AuthHandler.Signup)
+	auth.Post("/login", login, deps.AuthHandler.Login)
+	auth.Post("/mfa/verify", login, deps.AuthHandler.VerifyMFA)
+	auth.Post("/refresh", middleware.RateLimitMiddleware(60, time.Minute), deps.AuthHandler.Refresh)
+	auth.Post("/verify-email", login, deps.AuthHandler.VerifyEmail)
+	auth.Post("/verify-email/resend", recovery, deps.AuthHandler.ResendVerification)
+	auth.Post("/password/forgot", recovery, deps.AuthHandler.ForgotPassword)
+	auth.Post("/password/reset", login, deps.AuthHandler.ResetPassword)
+}
 
-	sessions := protected.Group("/sessions")
-	sessions.Get("", deps.SessionHandler.ListSessions)
-	sessions.Post("", deps.SessionHandler.StartSession)
-	sessions.Get("/:id", deps.SessionHandler.GetSession)
-	sessions.Post("/:classId/rotate", deps.SessionHandler.RotateCode)
-	sessions.Post("/:classId/close", deps.SessionHandler.CloseSession)
+// setupAccountRoutes registers self-service endpoints for any signed-in user.
+func setupAccountRoutes(r chain, deps Dependencies) {
+	r.Post("/auth/logout", deps.AuthHandler.Logout)
+	r.Post("/auth/logout-all", deps.AuthHandler.LogoutAll)
+	r.Get("/profile", deps.ProfileHandler.GetProfile)
+	r.Put("/profile", deps.ProfileHandler.UpdateProfile)
+	r.Post("/profile/onboarding", deps.ProfileHandler.SetupOnboarding)
+	r.Get("/classes/discover", deps.ClassHandler.DiscoverClasses)
+	r.Post("/classes/students/lookup", deps.ClassHandler.LookupStudents)
 
-	attendance := protected.Group("/attendance")
-	attendance.Post("/checkin", deps.AttendanceHandler.SubmitCheckIn)
-	attendance.Get("/receipts", deps.AttendanceHandler.ListReceipts)
-	attendance.Get("/sessions/:sessionId/roster", deps.AttendanceHandler.GetSessionRoster)
-	attendance.Patch("/sessions/:sessionId/roster/:studentId", deps.AttendanceHandler.OverrideRosterStatus)
+	sec := deps.SecurityHandler
+	r.Get("/account/security", sec.Status)
+	r.Put("/account/password", sec.ChangePassword)
+	r.Post("/account/mfa/setup", sec.BeginMFA)
+	r.Post("/account/mfa/enable", sec.ConfirmMFA)
+	r.Post("/account/mfa/backup-codes", sec.RegenerateCodes)
+	r.Post("/account/mfa/disable", sec.DisableMFA)
+	r.Get("/account/sessions", sec.Sessions)
+	r.Delete("/account/sessions/:id", sec.RevokeSession)
+	r.Get("/account/role-requests", sec.MyRoleRequests)
+	r.Post("/account/role-requests", sec.RequestRole)
+}
 
-	requests := protected.Group("/requests")
-	requests.Get("", deps.RequestHandler.ListRequests)
-	requests.Post("", deps.RequestHandler.CreateRequest)
-	requests.Patch("/:id/review", deps.RequestHandler.ReviewRequest)
+func setupAdminRoutes(admin chain, h *handlers.AdminHandler) {
+	admin.Get("/admin/overview", h.Overview)
+	admin.Get("/admin/users", h.ListUsers)
+	admin.Post("/admin/users/:id/unlock", h.UnlockUser)
+	admin.Patch("/admin/users/:id/status", h.SetUserStatus)
+	admin.Get("/admin/roles", h.Roles)
+	admin.Get("/admin/role-requests", h.RoleRequests)
+	admin.Patch("/admin/role-requests/:id/review", h.ReviewRoleRequest)
+	admin.Get("/admin/access-review", h.AccessReview)
+	admin.Post("/admin/access-review", h.CompleteAccessReview)
+	admin.Get("/admin/audit-logs", h.AuditLogs)
+	admin.Get("/admin/audit-logs/verify", h.VerifyAudit)
+	admin.Get("/admin/alerts", h.Alerts)
+	admin.Patch("/admin/alerts/:id/ack", h.AckAlert)
+	admin.Get("/admin/backups", h.Backups)
+	admin.Post("/admin/backups", h.CreateBackup)
+	admin.Post("/admin/backups/:name/verify", h.VerifyBackup)
+}
+
+func setupClassroomRoutes(p chain, deps Dependencies) {
+	p.Get("/dashboard", deps.DashboardHandler.GetDashboard)
+	p.Get("/calendar", deps.DashboardHandler.ListCalendar)
+
+	p.Get("/classes", deps.ClassHandler.ListClasses)
+	p.Post("/classes", deps.ClassHandler.CreateClass)
+	p.Post("/classes/join", deps.ClassHandler.JoinClass)
+	p.Get("/classes/join-requests", deps.ClassHandler.ListJoinRequests)
+	p.Post("/classes/join-requests", deps.ClassHandler.RequestJoinClass)
+	p.Patch("/classes/join-requests/:id/review", deps.ClassHandler.ReviewJoinRequest)
+	p.Get("/classes/students", deps.ClassHandler.ListDirectory)
+	p.Post("/classes/students", deps.ClassHandler.EnrollSingleStudent)
+	p.Post("/classes/students/bulk", deps.ClassHandler.BulkEnrollStudents)
+	p.Get("/classes/:id", deps.ClassHandler.GetClass)
+	p.Put("/classes/:id", deps.ClassHandler.UpdateClass)
+	p.Delete("/classes/:id", deps.ClassHandler.DeleteClass)
+
+	p.Get("/sessions", deps.SessionHandler.ListSessions)
+	p.Post("/sessions", deps.SessionHandler.StartSession)
+	p.Get("/sessions/:id", deps.SessionHandler.GetSession)
+	p.Post("/sessions/:classId/rotate", deps.SessionHandler.RotateCode)
+	p.Post("/sessions/:classId/close", deps.SessionHandler.CloseSession)
+
+	p.Post("/attendance/checkin", deps.AttendanceHandler.SubmitCheckIn)
+	p.Get("/attendance/receipts", deps.AttendanceHandler.ListReceipts)
+	p.Get("/attendance/sessions/:sessionId/roster", deps.AttendanceHandler.GetSessionRoster)
+	p.Patch("/attendance/sessions/:sessionId/roster/:studentId", deps.AttendanceHandler.OverrideRosterStatus)
+
+	p.Get("/requests", deps.RequestHandler.ListRequests)
+	p.Post("/requests", deps.RequestHandler.CreateRequest)
+	p.Patch("/requests/:id/review", deps.RequestHandler.ReviewRequest)
 }

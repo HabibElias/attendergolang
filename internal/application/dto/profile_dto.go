@@ -42,4 +42,6 @@ type ProfileResponse struct {
 	OnboardingGoal     string    `json:"onboardingGoal,omitempty"`
 	WorkflowPreference string    `json:"workflowPreference,omitempty"`
 	AccessToken        string    `json:"accessToken,omitempty"`
+	MFAEnabled         bool      `json:"mfaEnabled"`
+	EmailVerified      bool      `json:"emailVerified"`
 }

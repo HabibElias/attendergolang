@@ -31,9 +31,10 @@ type Security struct {
 }
 
 type Config struct {
-	DB       Database
-	App      App
-	Security Security
+	DB        Database
+	App       App
+	Security  Security
+	Hardening Hardening
 }
 
 var CFG *Config
@@ -45,7 +46,7 @@ func InitConfig() {
 
 	secret := getEnvString(
 		"SECURITY_SECRET",
-		"dev-attender-local-secret-change-in-production-32-chars-minimum",
+		devSecretDefault,
 	)
 	if len(secret) < 32 {
 		log.Fatalf("FATAL: SECURITY_SECRET must be at least 32 characters (current: %d)", len(secret))
@@ -69,9 +70,10 @@ func InitConfig() {
 		Security: Security{
 			Complexity:      getEnvInt("SECURITY_COMPLEXITY", 10),
 			Secret:          secret,
-			AccessExpiries:  getEnvInt("SECURITY_ACCESS_EXPIRIES", 3600),
+			AccessExpiries:  getEnvInt("SECURITY_ACCESS_EXPIRIES", 900),
 			RefreshExpiries: getEnvInt("SECURITY_REFRESH_EXPIRIES", 604800),
 		},
+		Hardening: loadHardening(secret),
 	}
 }
 

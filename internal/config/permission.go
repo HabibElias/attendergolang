@@ -57,7 +57,29 @@ var permStudentRequests = []Permission{
 	{API: "/requests", Method: "POST"},
 }
 
+// permAdmin covers security administration only; admins get no classroom
+// data access (least privilege, separation from teaching duties).
+var permAdmin = []Permission{
+	{API: "/admin/overview", Method: "GET"},
+	{API: "/admin/users", Method: "GET"},
+	{API: "/admin/users/:id/unlock", Method: "POST"},
+	{API: "/admin/users/:id/status", Method: "PATCH"},
+	{API: "/admin/roles", Method: "GET"},
+	{API: "/admin/role-requests", Method: "GET"},
+	{API: "/admin/role-requests/:id/review", Method: "PATCH"},
+	{API: "/admin/access-review", Method: "GET"},
+	{API: "/admin/access-review", Method: "POST"},
+	{API: "/admin/audit-logs", Method: "GET"},
+	{API: "/admin/audit-logs/verify", Method: "GET"},
+	{API: "/admin/alerts", Method: "GET"},
+	{API: "/admin/alerts/:id/ack", Method: "PATCH"},
+	{API: "/admin/backups", Method: "GET"},
+	{API: "/admin/backups", Method: "POST"},
+	{API: "/admin/backups/:name/verify", Method: "POST"},
+}
+
 var RolePermissions = map[string][]Permission{
+	valueobjects.RoleAdmin: permAdmin,
 	valueobjects.RoleTeacher: mergePermissions(
 		permSharedWorkspace,
 		permTeacherClasses,

@@ -26,3 +26,9 @@ coverage.txt
 Thumbs.db
 .idea/
 .vscode/
+
+# Security artifacts (contain encrypted data and audit trails)
+/logs/
+/backups/
+*.db.enc
+*.db.enc.sha256

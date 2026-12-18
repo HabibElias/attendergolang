@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/HabibElias/attendergolang/internal/domain/entities"
 	domain_errors "github.com/HabibElias/attendergolang/internal/domain/errors"
@@ -65,5 +66,37 @@ func (r *userRepository) Update(ctx context.Context, user *entities.User) error 
 func (r *userRepository) ListByRole(ctx context.Context, role string) ([]entities.User, error) {
 	var users []entities.User
 	err := r.db.WithContext(ctx).Where("role = ?", role).Order("full_name ASC").Find(&users).Error
+	return users, err
+}
+
+func (r *userRepository) UpdateFields(ctx context.Context, id uuid.UUID, fields map[string]interface{}) error {
+	return r.db.WithContext(ctx).Model(&entities.User{}).Where("id = ?", id).Updates(fields).Error
+}
+
+func (r *userRepository) List(ctx context.Context, f repositories.UserFilter) ([]entities.User, error) {
+	q := r.db.WithContext(ctx).Model(&entities.User{})
+	if f.Role != "" {
+		q = q.Where("role = ?", f.Role)
+	}
+	if term := strings.TrimSpace(strings.ToLower(f.Query)); term != "" {
+		like := "%" + term + "%"
+		q = q.Where("LOWER(email) LIKE ? OR LOWER(full_name) LIKE ?", like, like)
+	}
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	var users []entities.User
+	err := q.Order("created_at DESC").Limit(limit).Find(&users).Error
+	return users, err
+}
+
+// ListStalePrivileged returns active privileged users with no login since before.
+func (r *userRepository) ListStalePrivileged(ctx context.Context, roles []string, before time.Time) ([]entities.User, error) {
+	var users []entities.User
+	err := r.db.WithContext(ctx).
+		Where("role IN ? AND disabled = ?", roles, false).
+		Where("(last_login_at IS NULL AND created_at < ?) OR last_login_at < ?", before, before).
+		Order("last_login_at ASC").Find(&users).Error
 	return users, err
 }

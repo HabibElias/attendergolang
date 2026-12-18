@@ -26,22 +26,59 @@ func (r *sessionTokenRepository) FindActiveByUserID(ctx context.Context, userID 
 	var sessions []entities.Session
 	err := r.db.WithContext(ctx).
 		Where("user_id = ? AND active = ? AND expires_at > ?", userID, true, time.Now()).
-		Find(&sessions).Error
+		Order("last_used_at DESC").Find(&sessions).Error
 	return sessions, err
 }
 
-func (r *sessionTokenRepository) Revoke(ctx context.Context, id uuid.UUID) error {
-	now := time.Now()
-	return r.db.WithContext(ctx).
-		Model(&entities.Session{}).
-		Where("id = ?", id).
-		Updates(map[string]interface{}{"active": false, "terminated_at": &now}).Error
+func (r *sessionTokenRepository) FindByID(ctx context.Context, id uuid.UUID) (*entities.Session, error) {
+	var s entities.Session
+	if err := r.db.WithContext(ctx).First(&s, "id = ?", id).Error; err != nil {
+		return nil, err
+	}
+	return &s, nil
 }
 
-func (r *sessionTokenRepository) RevokeAllByUserID(ctx context.Context, userID uuid.UUID) error {
+// FindByTokenHash also returns revoked sessions so token reuse can be detected.
+func (r *sessionTokenRepository) FindByTokenHash(ctx context.Context, hash string) (*entities.Session, error) {
+	var s entities.Session
+	if err := r.db.WithContext(ctx).First(&s, "refresh_token_hash = ?", hash).Error; err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (r *sessionTokenRepository) Touch(ctx context.Context, id uuid.UUID) error {
+	return r.db.WithContext(ctx).Model(&entities.Session{}).Where("id = ?", id).
+		Update("last_used_at", time.Now()).Error
+}
+
+func revokeUpdates(reason string) map[string]interface{} {
 	now := time.Now()
-	return r.db.WithContext(ctx).
-		Model(&entities.Session{}).
-		Where("user_id = ? AND active = ?", userID, true).
-		Updates(map[string]interface{}{"active": false, "terminated_at": &now}).Error
+	return map[string]interface{}{"active": false, "terminated_at": &now, "revoked_reason": reason}
+}
+
+// Revoke ends one session row (reason "rotated" keeps its access token usable until expiry).
+func (r *sessionTokenRepository) Revoke(ctx context.Context, id uuid.UUID, reason string) error {
+	return r.db.WithContext(ctx).Model(&entities.Session{}).Where("id = ?", id).
+		Updates(revokeUpdates(reason)).Error
+}
+
+// revocable matches rows that are active or merely rotated, so stale access
+// tokens of rotated rows also stop working after a logout or theft response.
+const revocable = "(active = ? OR revoked_reason = 'rotated')"
+
+func (r *sessionTokenRepository) RevokeFamily(ctx context.Context, familyID uuid.UUID, reason string) error {
+	return r.db.WithContext(ctx).Model(&entities.Session{}).
+		Where("family_id = ? AND "+revocable, familyID, true).Updates(revokeUpdates(reason)).Error
+}
+
+func (r *sessionTokenRepository) RevokeAllByUserID(ctx context.Context, userID uuid.UUID, reason string) error {
+	return r.db.WithContext(ctx).Model(&entities.Session{}).
+		Where("user_id = ? AND "+revocable, userID, true).Updates(revokeUpdates(reason)).Error
+}
+
+func (r *sessionTokenRepository) RevokeOthers(ctx context.Context, userID, keepFamily uuid.UUID, reason string) error {
+	return r.db.WithContext(ctx).Model(&entities.Session{}).
+		Where("user_id = ? AND family_id <> ? AND "+revocable, userID, keepFamily, true).
+		Updates(revokeUpdates(reason)).Error
 }

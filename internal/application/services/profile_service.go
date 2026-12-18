@@ -3,6 +3,7 @@ package services
 import (
 	"context"
 	"errors"
+	"github.com/HabibElias/attendergolang/internal/application/reqctx"
 	"strings"
 
 	"github.com/HabibElias/attendergolang/internal/application/dto"
@@ -79,7 +80,7 @@ func (s *ProfileService) SetupOnboarding(ctx context.Context, userID uuid.UUID, 
 
 	s.seedStarterCourse(ctx, user, req)
 
-	accessToken, err := s.tokens.GenerateAccessToken(user.ID, user.Role)
+	accessToken, err := s.tokens.GenerateAccessToken(user.ID, user.Role, reqctx.Resolve(ctx).SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -222,5 +223,7 @@ func toProfileResponse(user *entities.User, accessToken string) *dto.ProfileResp
 		OnboardingGoal:     user.OnboardingGoal,
 		WorkflowPreference: user.WorkflowPreference,
 		AccessToken:        accessToken,
+		MFAEnabled:         user.MFAEnabled,
+		EmailVerified:      user.EmailVerifiedAt != nil,
 	}
 }

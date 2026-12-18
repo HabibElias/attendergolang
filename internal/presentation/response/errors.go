@@ -9,7 +9,30 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
+type codedError struct {
+	err    error
+	status int
+	code   string
+}
+
+// securityErrors map auth/governance errors to stable, non-sensitive codes.
+var securityErrors = []codedError{
+	{domain_errors.ErrInvalidToken, fiber.StatusBadRequest, "INVALID_TOKEN"},
+	{domain_errors.ErrEmailNotVerified, fiber.StatusForbidden, "EMAIL_NOT_VERIFIED"},
+	{domain_errors.ErrAccountLocked, fiber.StatusLocked, "ACCOUNT_LOCKED"},
+	{domain_errors.ErrAccountDisabled, fiber.StatusForbidden, "ACCOUNT_DISABLED"},
+	{domain_errors.ErrCaptchaFailed, fiber.StatusBadRequest, "CAPTCHA_FAILED"},
+	{domain_errors.ErrMFARequired, fiber.StatusForbidden, "MFA_REQUIRED"},
+	{domain_errors.ErrInvalidMFACode, fiber.StatusUnauthorized, "INVALID_MFA_CODE"},
+	{domain_errors.ErrSeparationOfDuties, fiber.StatusForbidden, "SEPARATION_OF_DUTIES"},
+}
+
 func HandleDomainError(c *fiber.Ctx, err error) error {
+	for _, ce := range securityErrors {
+		if errors.Is(err, ce.err) {
+			return ErrorWithCode(c, ce.status, ce.code, ce.err.Error())
+		}
+	}
 	switch {
 	case errors.Is(err, domain_errors.ErrInvalidInput):
 		var vErr *utils.ValidationError
@@ -36,7 +59,8 @@ func HandleDomainError(c *fiber.Ctx, err error) error {
 		errors.Is(err, domain_errors.ErrConflict):
 		return Conflict(c, err.Error())
 	default:
-		log.Printf("unhandled domain error: %v", err)
+		// Details stay in server logs; clients get a generic message.
+		log.Printf("unhandled domain error on %s %s: %v", c.Method(), c.Path(), err)
 		return Internal(c, "The request could not be completed.")
 	}
 }

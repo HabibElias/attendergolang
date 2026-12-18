@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 )
 
+const jwtIssuer = "attender-api"
+
 type JWTUtils struct {
 	secret          string
 	accessExpiries  int
@@ -23,38 +25,41 @@ var (
 )
 
 func NewJWTUtils(secret string, accessExpiries, refreshExpiries int) *JWTUtils {
-	return &JWTUtils{
-		secret:          secret,
-		accessExpiries:  accessExpiries,
-		refreshExpiries: refreshExpiries,
-	}
+	return &JWTUtils{secret: secret, accessExpiries: accessExpiries, refreshExpiries: refreshExpiries}
 }
 
 func InitJWT(cfg *config.Config) {
 	jwtOnce.Do(func() {
-		JWT = NewJWTUtils(
-			cfg.Security.Secret,
-			cfg.Security.AccessExpiries,
-			cfg.Security.RefreshExpiries,
-		)
+		JWT = NewJWTUtils(cfg.Security.Secret, cfg.Security.AccessExpiries, cfg.Security.RefreshExpiries)
 	})
 }
 
-func (j *JWTUtils) GenerateAccessToken(userID uuid.UUID, role string) (string, error) {
-	return j.generateToken(userID, role, j.accessExpiries, valueobjects.TokenTypeAccess)
+// GenerateAccessToken issues a short-lived token bound to a refresh session.
+func (j *JWTUtils) GenerateAccessToken(userID uuid.UUID, role string, sessionID uuid.UUID) (string, error) {
+	return j.generateToken(userID, role, sessionID, j.accessExpiries, valueobjects.TokenTypeAccess)
 }
 
-func (j *JWTUtils) GenerateRefreshToken(userID uuid.UUID, role string) (string, error) {
-	return j.generateToken(userID, role, j.refreshExpiries, valueobjects.TokenTypeRefresh)
+// GenerateRefreshToken issues a rotating refresh token bound to a session row.
+func (j *JWTUtils) GenerateRefreshToken(userID uuid.UUID, role string, sessionID uuid.UUID) (string, error) {
+	return j.generateToken(userID, role, sessionID, j.refreshExpiries, valueobjects.TokenTypeRefresh)
 }
 
-func (j *JWTUtils) generateToken(userID uuid.UUID, role string, expirySeconds int, tokenType int8) (string, error) {
+// GenerateMFAChallenge issues a token proving the first factor succeeded.
+func (j *JWTUtils) GenerateMFAChallenge(userID uuid.UUID, ttlSeconds int) (string, error) {
+	return j.generateToken(userID, "", uuid.Nil, ttlSeconds, valueobjects.TokenTypeMFAChallenge)
+}
+
+func (j *JWTUtils) generateToken(userID uuid.UUID, role string, sessionID uuid.UUID, expirySeconds int, tokenType int8) (string, error) {
+	now := time.Now()
 	claims := jwt.MapClaims{
+		"iss":        jwtIssuer,
+		"jti":        uuid.NewString(),
 		"user_id":    userID.String(),
+		"sid":        sessionID.String(),
 		"role":       role,
 		"token_type": tokenType,
-		"exp":        time.Now().Add(time.Duration(expirySeconds) * time.Second).Unix(),
-		"iat":        time.Now().Unix(),
+		"exp":        now.Add(time.Duration(expirySeconds) * time.Second).Unix(),
+		"iat":        now.Unix(),
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
 	return token.SignedString([]byte(j.secret))
@@ -67,41 +72,36 @@ func (j *JWTUtils) DecodeToken(tokenString string) (valueobjects.DecodedToken, e
 			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
 		}
 		return []byte(j.secret), nil
-	})
+	}, jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer(jwtIssuer), jwt.WithExpirationRequired())
 	if err != nil {
 		return out, fmt.Errorf("invalid token: %w", err)
 	}
-
 	claims, ok := token.Claims.(jwt.MapClaims)
 	if !ok || !token.Valid {
 		return out, fmt.Errorf("invalid token claims")
 	}
+	return decodeClaims(claims)
+}
 
-	expFloat, ok := claims["exp"].(float64)
-	if !ok || time.Now().Unix() > int64(expFloat) {
-		return out, fmt.Errorf("token expired")
+func decodeClaims(claims jwt.MapClaims) (valueobjects.DecodedToken, error) {
+	var out valueobjects.DecodedToken
+	if exp, ok := claims["exp"].(float64); ok {
+		out.ExpiresAt = int64(exp)
 	}
-	out.ExpiresAt = int64(expFloat)
-
-	userIDStr, ok := claims["user_id"].(string)
-	if !ok {
-		return out, fmt.Errorf("missing user_id claim")
-	}
+	userIDStr, _ := claims["user_id"].(string)
 	parsedID, err := uuid.Parse(userIDStr)
 	if err != nil {
-		return out, fmt.Errorf("invalid user_id claim: %w", err)
+		return out, fmt.Errorf("invalid user_id claim")
 	}
 	out.UserID = parsedID
-
-	if role, ok := claims["role"].(string); ok {
-		out.Role = role
+	if sid, ok := claims["sid"].(string); ok {
+		out.SessionID, _ = uuid.Parse(sid)
 	}
-
-	tokenTypeFloat, ok := claims["token_type"].(float64)
+	out.Role, _ = claims["role"].(string)
+	tokenType, ok := claims["token_type"].(float64)
 	if !ok {
 		return out, fmt.Errorf("missing token_type claim")
 	}
-	out.TokenType = int8(tokenTypeFloat)
-
+	out.TokenType = int8(tokenType)
 	return out, nil
 }

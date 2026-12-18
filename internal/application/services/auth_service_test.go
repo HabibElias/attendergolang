@@ -3,6 +3,10 @@ package services_test
 import (
 	"context"
 	"testing"
+	"time"
+
+	"github.com/HabibElias/attendergolang/internal/config"
+	"github.com/HabibElias/attendergolang/internal/domain/repositories"
 
 	"github.com/HabibElias/attendergolang/internal/application/dto"
 	"github.com/HabibElias/attendergolang/internal/application/services"
@@ -13,6 +17,24 @@ import (
 	"github.com/HabibElias/attendergolang/internal/infrastructure/security"
 	"github.com/stretchr/testify/require"
 )
+
+var testUsers repositories.UserRepository
+
+const strongPassword = "Correct-Horse-42!"
+
+// signupVerified registers, verifies the email out of band, and signs in.
+func signupVerified(t *testing.T, ctx context.Context, authSvc *services.AuthService, name, email string) *dto.AuthResponse {
+	t.Helper()
+	_, err := authSvc.Signup(ctx, dto.SignupRequest{FullName: name, Email: email, Password: strongPassword})
+	require.NoError(t, err)
+	user, err := testUsers.GetByEmail(ctx, email)
+	require.NoError(t, err)
+	now := time.Now()
+	require.NoError(t, testUsers.UpdateFields(ctx, user.ID, map[string]interface{}{"email_verified_at": &now}))
+	res, err := authSvc.Login(ctx, dto.LoginRequest{Email: email, Password: strongPassword})
+	require.NoError(t, err)
+	return res
+}
 
 func setupTestServices(t *testing.T) (
 	*services.AuthService,
@@ -39,7 +61,15 @@ func setupTestServices(t *testing.T) (
 	hasher := security.NewBcryptHasher(4)
 	tokens := security.NewJWTUtils("test-secret-with-more-than-thirty-two-bytes-123", 3600, 7200)
 
-	authSvc := services.NewAuthService(userRepo, sessionTokenRepo, hasher, tokens, 7200)
+	cipher, err := security.NewCipher(make([]byte, 32))
+	require.NoError(t, err)
+	audit := services.NewAuditService(gormRepo.NewAuditRepository(db), cipher, "")
+	authSvc := services.NewAuthService(services.AuthDeps{
+		Users: userRepo, Sessions: sessionTokenRepo, Security: gormRepo.NewSecurityRepository(db),
+		Hasher: hasher, Tokens: tokens, Policy: security.NewPasswordPolicy(12, "local"),
+		Captcha: security.NewCaptchaVerifier("none", ""), Mailer: security.NewOutboxMailer(""), Cipher: cipher, Audit: audit,
+	}, services.AuthSettings{Hardening: config.DefaultHardening("test-secret-with-more-than-thirty-two-bytes-123"), RefreshTTL: 2 * time.Hour})
+	testUsers = userRepo
 	classSvc := services.NewClassService(classRepo, userRepo, attSessionRepo, attRepo, joinReqRepo, hasher)
 	profileSvc := services.NewProfileService(userRepo, classRepo, classSvc, tokens)
 	sessSvc := services.NewSessionService(attSessionRepo, attRepo, classRepo)
@@ -52,12 +82,7 @@ func TestOnboardingRoleLockAndAttendanceLifecycle(t *testing.T) {
 	ctx := context.Background()
 	authSvc, profileSvc, classSvc, sessSvc, reqSvc, dashSvc := setupTestServices(t)
 
-	teacherSignup, err := authSvc.Signup(ctx, dto.SignupRequest{
-		FullName: "Prof. Eleanor Vance",
-		Email:    "eleanor@university.edu",
-		Password: "password123",
-	})
-	require.NoError(t, err)
+	teacherSignup := signupVerified(t, ctx, authSvc, "Prof. Eleanor Vance", "eleanor@university.edu")
 	require.False(t, teacherSignup.User.ProfileComplete)
 
 	profile, err := profileSvc.SetupOnboarding(ctx, teacherSignup.User.ID, dto.SetupProfileRequest{
@@ -93,12 +118,7 @@ func TestOnboardingRoleLockAndAttendanceLifecycle(t *testing.T) {
 	require.Len(t, live.AttendanceCode, 6)
 	require.Greater(t, live.SecondsRemaining, 0)
 
-	studentSignup, err := authSvc.Signup(ctx, dto.SignupRequest{
-		FullName: "David Miller",
-		Email:    "david@university.edu",
-		Password: "password123",
-	})
-	require.NoError(t, err)
+	studentSignup := signupVerified(t, ctx, authSvc, "David Miller", "david@university.edu")
 	_, err = profileSvc.SetupOnboarding(ctx, studentSignup.User.ID, dto.SetupProfileRequest{
 		Role:       valueobjects.RoleStudent,
 		Department: "B.Sc. Computer Science",

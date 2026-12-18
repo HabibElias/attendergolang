@@ -30,7 +30,7 @@ func main() {
 	}
 
 	seedDemoData(database.DB)
-	log.Println("Seeded Attender demo workspace (teacher@attender.com / TeacherPass123!, student@attender.com / StudentPass123!).")
+	log.Println("Seeded Attender demo workspace (teacher@attender.com / TeacherPass123!, student@attender.com / StudentPass123!, admin@attender.com + security@attender.com / Gatekeeper#2026!).")
 }
 
 func clearAll(db *gorm.DB) {
@@ -44,6 +44,11 @@ func clearAll(db *gorm.DB) {
 		&entities.ClassSchedule{},
 		&entities.Classroom{},
 		&entities.Session{},
+		&entities.VerificationToken{},
+		&entities.MFABackupCode{},
+		&entities.RoleChangeRequest{},
+		&entities.AccessReview{},
+		&entities.SecurityAlert{},
 		&entities.User{},
 	}
 	for _, m := range models {
@@ -113,6 +118,8 @@ func seedDemoData(db *gorm.DB) {
 	}
 
 	seedAltSection(db, teacherTwo)
+	seedAdmins(db)
+	defer markSeedVerified(db)
 
 	var count int64
 	db.Model(&entities.Classroom{}).Where("teacher_id = ?", teacher.ID).Count(&count)
@@ -276,4 +283,29 @@ func seedAltSection(db *gorm.DB, teacherTwo entities.User) {
 	}
 	db.Where("teacher_id = ? AND code = ?", altSection.TeacherID, altSection.Code).
 		FirstOrCreate(&altSection)
+}
+
+// seedAdmins creates two security administrators so role changes can always
+// be approved by someone other than the requester (separation of duties).
+// Both must enroll MFA at first sign-in before admin tools unlock.
+func seedAdmins(db *gorm.DB) {
+	hash, err := security.PWD.HashPassword("Gatekeeper#2026!")
+	if err != nil {
+		log.Fatalf("hash error: %v", err)
+	}
+	admins := []entities.User{
+		{ID: uuid.MustParse("44444444-4444-4444-8444-444444444001"), Email: "admin@attender.com", PasswordHash: hash, FullName: "Meseret Alemu", Role: valueobjects.RoleAdmin, Department: "IT Security Office", Code: "ADM-0001", ProfileComplete: true},
+		{ID: uuid.MustParse("44444444-4444-4444-8444-444444444002"), Email: "security@attender.com", PasswordHash: hash, FullName: "Dawit Haile", Role: valueobjects.RoleAdmin, Department: "IT Security Office", Code: "ADM-0002", ProfileComplete: true},
+	}
+	for i := range admins {
+		db.FirstOrCreate(&admins[i], "email = ?", admins[i].Email)
+	}
+}
+
+// markSeedVerified activates seeded demo accounts (they skip email verification).
+func markSeedVerified(db *gorm.DB) {
+	now := time.Now()
+	db.Model(&entities.User{}).
+		Where("(email LIKE ? OR email LIKE ?) AND email_verified_at IS NULL", "%@attender.com", "%@university.edu").
+		Updates(map[string]interface{}{"email_verified_at": &now, "password_changed_at": &now})
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"github.com/HabibElias/attendergolang/internal/config"
@@ -13,6 +14,7 @@ import (
 	"github.com/HabibElias/attendergolang/internal/presentation/http/router"
 	"github.com/gofiber/fiber/v2"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 type apiEnvelope struct {
@@ -21,7 +23,18 @@ type apiEnvelope struct {
 	Data    json.RawMessage `json:"data"`
 }
 
+var (
+	testDB  *gorm.DB
+	testApp *fiber.App
+)
+
+const strongPassword = "Correct-Horse-42!"
+
 func setupTestServer(t *testing.T) *fiber.App {
+	return setupTestServerWithBackups(t, "")
+}
+
+func setupTestServerWithBackups(t *testing.T, backupDir string) *fiber.App {
 	t.Helper()
 	config.CFG = &config.Config{
 		DB: config.Database{Path: ":memory:"},
@@ -40,6 +53,12 @@ func setupTestServer(t *testing.T) *fiber.App {
 	db, err := database.OpenSQLite(":memory:")
 	require.NoError(t, err)
 	require.NoError(t, database.MigrateModels(db))
+	testDB = db
+	config.CFG.Hardening = config.DefaultHardening(config.CFG.Security.Secret)
+	if backupDir != "" {
+		config.CFG.Hardening.BackupDir = filepath.Join(backupDir, "primary")
+		config.CFG.Hardening.BackupOffsiteDir = filepath.Join(backupDir, "offsite")
+	}
 	return router.BuildApp(db, config.CFG)
 }
 
@@ -63,6 +82,24 @@ func doJSON(t *testing.T, app *fiber.App, method, path, token string, body inter
 	return resp.StatusCode, env
 }
 
+// registerAndLogin signs up, verifies the email out of band, and returns an access token.
+func registerAndLogin(t *testing.T, app *fiber.App, name, email string) string {
+	t.Helper()
+	status, _ := doJSON(t, app, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
+		"fullName": name, "email": email, "password": strongPassword,
+	})
+	require.Equal(t, http.StatusCreated, status)
+	require.NoError(t, testDB.Exec("UPDATE users SET email_verified_at = CURRENT_TIMESTAMP WHERE email = ?", email).Error)
+	status, env := doJSON(t, app, http.MethodPost, "/api/v1/auth/login", "", map[string]string{"email": email, "password": strongPassword})
+	require.Equal(t, http.StatusOK, status)
+	var data struct {
+		AccessToken string `json:"accessToken"`
+	}
+	require.NoError(t, json.Unmarshal(env.Data, &data))
+	require.NotEmpty(t, data.AccessToken)
+	return data.AccessToken
+}
+
 func TestHTTPWorkflowSmoke(t *testing.T) {
 	app := setupTestServer(t)
 
@@ -70,23 +107,12 @@ func TestHTTPWorkflowSmoke(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.True(t, env.Success)
 
-	status, env = doJSON(t, app, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
-		"fullName": "Dr. Jane Smith",
-		"email":    "jane@university.edu",
-		"password": "password123",
-	})
-	require.Equal(t, http.StatusCreated, status)
+	janeToken := registerAndLogin(t, app, "Dr. Jane Smith", "jane@university.edu")
 
-	var signupData struct {
-		AccessToken string `json:"accessToken"`
-	}
-	require.NoError(t, json.Unmarshal(env.Data, &signupData))
-	require.NotEmpty(t, signupData.AccessToken)
-
-	status, _ = doJSON(t, app, http.MethodGet, "/api/v1/classes", signupData.AccessToken, nil)
+	status, _ = doJSON(t, app, http.MethodGet, "/api/v1/classes", janeToken, nil)
 	require.Equal(t, http.StatusForbidden, status)
 
-	status, env = doJSON(t, app, http.MethodPost, "/api/v1/profile/onboarding", signupData.AccessToken, map[string]string{
+	status, env = doJSON(t, app, http.MethodPost, "/api/v1/profile/onboarding", janeToken, map[string]string{
 		"role":       "teacher",
 		"courseCode": "CS 301",
 		"courseName": "Software Engineering",
@@ -109,13 +135,8 @@ func TestHTTPWorkflowSmoke(t *testing.T) {
 	require.Len(t, classes, 1)
 
 	// Create and onboard Alice so she is a real student account, while bob@ remains unregistered.
-	_, env = doJSON(t, app, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
-		"fullName": "Alice Student",
-		"email":    "alice@university.edu",
-		"password": "password123",
-	})
-	require.NoError(t, json.Unmarshal(env.Data, &signupData))
-	_, _ = doJSON(t, app, http.MethodPost, "/api/v1/profile/onboarding", signupData.AccessToken, map[string]interface{}{
+	aliceToken := registerAndLogin(t, app, "Alice Student", "alice@university.edu")
+	_, _ = doJSON(t, app, http.MethodPost, "/api/v1/profile/onboarding", aliceToken, map[string]interface{}{
 		"role": "student",
 	})
 
@@ -161,17 +182,12 @@ func TestHTTPWorkflowSmoke(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(env.Data, &live))
 
-	_, env = doJSON(t, app, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
-		"fullName": "Bob Student",
-		"email":    "student2@university.edu",
-		"password": "password123",
-	})
-	require.NoError(t, json.Unmarshal(env.Data, &signupData))
+	bobToken := registerAndLogin(t, app, "Bob Student", "student2@university.edu")
 	// Student discover search must succeed during onboarding BEFORE role lock.
-	status, env = doJSON(t, app, http.MethodGet, "/api/v1/classes/discover?q=CS%20301", signupData.AccessToken, nil)
+	status, env = doJSON(t, app, http.MethodGet, "/api/v1/classes/discover?q=CS%20301", bobToken, nil)
 	require.Equal(t, http.StatusOK, status)
 
-	_, env = doJSON(t, app, http.MethodPost, "/api/v1/profile/onboarding", signupData.AccessToken, map[string]interface{}{
+	_, env = doJSON(t, app, http.MethodPost, "/api/v1/profile/onboarding", bobToken, map[string]interface{}{
 		"role": "student",
 	})
 	require.NoError(t, json.Unmarshal(env.Data, &onboarded))
